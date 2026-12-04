@@ -1,15 +1,20 @@
 #include "checksum.h"
 
+#include <array>
 #include <cctype>
+#include <condition_variable>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include <fcntl.h>
@@ -20,7 +25,10 @@
 
 namespace fs = std::filesystem;
 
-static constexpr size_t BUF_SIZE = 65536;
+// Data moves in blocks of BLOCK bytes; up to RING blocks are in flight
+// between the reading/writing thread and the hashing thread.
+static constexpr size_t BLOCK = 1 << 20;
+static constexpr size_t RING  = 4;
 
 namespace {
 
@@ -48,7 +56,7 @@ struct TempPath {
 
 // Builds an exception from the current errno. Call it before anything else can change errno.
 std::runtime_error sys_error(const std::string& what) {
-    return std::runtime_error(what + ": " + std::strerror(errno));
+    return std::runtime_error(what + ": " + std::generic_category().message(errno));
 }
 
 using MdCtx = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
@@ -202,7 +210,7 @@ std::string apply_preserved_attrs(int fd, const struct stat& src_st, const fs::p
         // macOS and the BSDs refuse the sticky bit on files for non-root users
         // (EFTYPE). It grants nothing, so retry without it.
         if (!(mode & S_ISVTX) || ::fchmod(fd, mode & ~S_ISVTX) != 0)
-            return "Cannot preserve permissions on " + dst.string() + ": " + std::strerror(err);
+            return "Cannot preserve permissions on " + dst.string() + ": " + std::generic_category().message(err);
     }
 
     if (!dropped.empty())
@@ -217,15 +225,131 @@ std::string preserve_dir_attributes(const fs::path& src, const fs::path& dst, bo
     struct stat src_st;
     if (::stat(src.c_str(), &src_st) != 0)
         return "Cannot preserve permissions on " + dst.string() + ": cannot stat " +
-               src.string() + ": " + std::strerror(errno);
+               src.string() + ": " + std::generic_category().message(errno);
     int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
     if (nofollow_dst)
         flags |= O_NOFOLLOW;
     Fd fd(::open(dst.c_str(), flags));
     if (fd.fd < 0)
-        return "Cannot preserve permissions on " + dst.string() + ": " + std::strerror(errno);
+        return "Cannot preserve permissions on " + dst.string() + ": " + std::generic_category().message(errno);
     return apply_preserved_attrs(fd.fd, src_st, dst);
 }
+
+namespace {
+
+// Reads, hashes and writes one block at a time. Used for files of one block or less.
+void copy_serial(int in, int out, EVP_MD_CTX* ctx, size_t bufsize,
+                 const fs::path& src, const fs::path& dst) {
+    std::vector<char> buf(bufsize);
+    while (const size_t n = read_some(in, buf, src)) {
+        digest_update(ctx, buf.data(), n);
+        write_all(out, buf.data(), n, dst);
+    }
+}
+
+// Overlaps hashing with I/O: this thread reads each block and writes it, while
+// a second thread hashes the same block. Blocks are hashed strictly in order,
+// and a buffer is only reused once it has been both written and hashed.
+// Returns false, having read nothing, if the hashing thread can't be started.
+bool copy_pipelined(int in, int out, EVP_MD_CTX* ctx, const fs::path& src, const fs::path& dst) {
+    std::vector<std::vector<char>> bufs(RING, std::vector<char>(BLOCK));
+    std::array<size_t, RING> lens{};
+    std::mutex m;
+    std::condition_variable cv;
+    size_t produced = 0, hashed = 0;  // blocks handed over / blocks hashed
+    bool eof = false, stop = false;
+    std::exception_ptr hash_error;
+
+    std::thread hasher;
+    try {
+        hasher = std::thread([&] {
+            try {
+                for (;;) {
+                    size_t i, n;
+                    {
+                        std::unique_lock<std::mutex> lk(m);
+                        cv.wait(lk, [&] { return stop || eof || hashed < produced; });
+                        if (stop || hashed == produced)
+                            return;  // Aborted, or end of file and everything hashed.
+                        i = hashed % RING;
+                        n = lens[i];
+                    }
+                    digest_update(ctx, bufs[i].data(), n);
+                    {
+                        std::lock_guard<std::mutex> lk(m);
+                        ++hashed;
+                    }
+                    cv.notify_all();
+                }
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lk(m);
+                    hash_error = std::current_exception();
+                    stop = true;
+                }
+                cv.notify_all();
+            }
+        });
+    } catch (const std::system_error&) {
+        return false;  // No thread available; the caller copies serially.
+    }
+
+    // Ends the hashing thread: after the last block, or at once on an error.
+    auto finish = [&](bool abort) {
+        {
+            std::lock_guard<std::mutex> lk(m);
+            (abort ? stop : eof) = true;
+        }
+        cv.notify_all();
+        hasher.join();
+    };
+
+    try {
+        for (size_t seq = 0;; ++seq) {
+            const size_t i = seq % RING;
+            {
+                // Wait until the block that last used this buffer has been hashed.
+                std::unique_lock<std::mutex> lk(m);
+                cv.wait(lk, [&] { return stop || seq - hashed < RING; });
+                if (stop)
+                    break;  // The hashing thread failed; reported below.
+            }
+            const size_t n = read_some(in, bufs[i], src);
+            if (n == 0)
+                break;
+            {
+                std::lock_guard<std::mutex> lk(m);
+                lens[i] = n;
+                ++produced;
+            }
+            cv.notify_all();
+            write_all(out, bufs[i].data(), n, dst);
+        }
+    } catch (...) {
+        finish(true);
+        throw;
+    }
+    finish(false);
+    if (hash_error)
+        std::rethrow_exception(hash_error);
+    return true;
+}
+
+// Copies everything from in to out, hashing every byte read into ctx.
+// size is the source's size when opened, used only to pick a strategy.
+void copy_data(int in, int out, EVP_MD_CTX* ctx, off_t size,
+               const fs::path& src, const fs::path& dst) {
+    if (size > static_cast<off_t>(BLOCK) && copy_pipelined(in, out, ctx, src, dst))
+        return;
+    // Small file (or no thread available): one buffer, sized to the file so a
+    // small file takes a single read.
+    const size_t bufsize = size < static_cast<off_t>(BLOCK)
+                               ? static_cast<size_t>(size) + 1
+                               : BLOCK;
+    copy_serial(in, out, ctx, bufsize, src, dst);
+}
+
+} // namespace
 
 static std::string finalise_hex(EVP_MD_CTX* ctx) {
     unsigned char hash[EVP_MAX_MD_SIZE];
@@ -250,7 +374,8 @@ std::string sha256_file(const fs::path& path) {
     struct stat st;
     Fd in = open_regular(path, st, "Cannot open: ");
 
-    std::vector<char> buf(BUF_SIZE);
+    std::vector<char> buf(st.st_size < static_cast<off_t>(BLOCK)
+                              ? static_cast<size_t>(st.st_size) + 1 : BLOCK);
     while (const size_t n = read_some(in.fd, buf, path))
         digest_update(ctx.get(), buf.data(), n);
 
@@ -295,7 +420,6 @@ CopyResult copy_and_sha256(const fs::path& src, const fs::path& dst, const CopyO
                                  "' are the same file");
 
     CopyResult result;
-    std::vector<char> buf(BUF_SIZE);
 
     // --- Non-regular destination (a device or FIFO, e.g. /dev/null) ---
     // These can't be renamed over, so they're written in place. A source hash
@@ -304,10 +428,7 @@ CopyResult copy_and_sha256(const fs::path& src, const fs::path& dst, const CopyO
         Fd out(::open(target.c_str(), O_WRONLY | O_CLOEXEC));
         if (out.fd < 0)
             throw sys_error("Cannot open destination: " + dst.string());
-        while (const size_t n = read_some(in.fd, buf, src)) {
-            digest_update(ctx.get(), buf.data(), n);
-            write_all(out.fd, buf.data(), n, dst);
-        }
+        copy_data(in.fd, out.fd, ctx.get(), src_st.st_size, src, dst);
         if (::close(out.release()) != 0)
             throw sys_error("Write error to: " + dst.string());
         result.hash = finalise_hex(ctx.get());
@@ -331,10 +452,7 @@ CopyResult copy_and_sha256(const fs::path& src, const fs::path& dst, const CopyO
     Fd out = create_temp_in(dir_of(target), create_mode, tmp,
                             "Cannot open destination: " + dst.string());
 
-    while (const size_t n = read_some(in.fd, buf, src)) {
-        digest_update(ctx.get(), buf.data(), n);
-        write_all(out.fd, buf.data(), n, dst);
-    }
+    copy_data(in.fd, out.fd, ctx.get(), src_st.st_size, src, dst);
 
     // Ownership and mode go on only after the contents are final.
     if (opts.preserve) {

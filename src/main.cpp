@@ -1,10 +1,20 @@
 #include "checksum.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <condition_variable>
+#include <deque>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <set>
+#include <mutex>
+#include <sstream>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -16,6 +26,7 @@ struct Options {
     bool no_clobber = false;
     bool recursive  = false;
     bool force      = false;  // copy a source even if it fails its .sha256 check
+    unsigned jobs   = 4;      // files copied at once with -r
 };
 
 static void print_usage() {
@@ -37,6 +48,8 @@ static void print_usage() {
         "  -p, --preserve       Preserve mode, owner and group where permitted; setuid/setgid\n"
         "                       bits are dropped if the owner/group cannot be kept\n"
         "  -n, --no-clobber     Do not overwrite existing destination files\n"
+        "  -j, --jobs N         Copy up to N files at once with -r or several sources\n"
+        "                       (default 4; use 1 for spinning disks)\n"
         "      --force          Copy a source even if it fails its .sha256 check; the\n"
         "                       destination's sidecar then records the current content\n"
         "      --verify FILE    Verify FILE against its .sha256 sidecar and exit\n"
@@ -107,17 +120,18 @@ static Expected sidecar_expectation(const fs::path& src) {
 // Reports a source that failed its integrity check. Without --force it is an
 // error and the caller must not copy (the caller counts the error); with
 // --force it is a warning. Returns true if the caller may go ahead.
+// Messages go to log, so a parallel copy can print each file's messages together.
 static bool integrity_failure(const std::string& what, const std::string& detail,
                               const std::string& refused_note, const Options& opts,
-                              int& warnings) {
+                              int& warnings, std::ostream& log = std::cerr) {
     if (opts.force) {
-        std::cerr << "checkcp: WARNING: Source integrity FAILED: " << what << "\n" << detail
+        log << "checkcp: WARNING: Source integrity FAILED: " << what << "\n" << detail
                   << "checkcp:   Continuing anyway (--force); the destination's checksums "
                      "record the current content.\n";
         ++warnings;
         return true;
     }
-    std::cerr << "checkcp: ERROR: Source integrity FAILED: " << what << "\n" << detail
+    log << "checkcp: ERROR: Source integrity FAILED: " << what << "\n" << detail
               << "checkcp:   " << refused_note << " Use --force to copy it anyway.\n";
     return false;
 }
@@ -128,26 +142,28 @@ static bool integrity_failure(const std::string& what, const std::string& detail
 // nofollow_dst: refuse to write through a symlink at dst (used by recursive copies).
 // given: the expected hash from a directory's checksums.sha256; if null, the
 // source's own '<src>.sha256' sidecar is used.
+// Messages go to log (see integrity_failure).
 static bool copy_file_core(const fs::path& src, const fs::path& dst,
                             const Options& opts, int& warnings, int& copied,
                             std::string& out_hash, bool nofollow_dst = false,
-                            const Expected* given = nullptr) {
+                            const Expected* given = nullptr, std::ostream& log = std::cerr) {
     out_hash.clear();
     std::error_code ec;
 
     // --- 1. Honour no-clobber (first, so a skipped file isn't hashed or refused) ---
     if (opts.no_clobber && fs::exists(dst, ec)) {
         if (opts.verbose)
-            std::cerr << "checkcp: Skipping (no-clobber): " << dst << "\n";
+            log << "checkcp: Skipping (no-clobber): " << dst << "\n";
         return true;
     }
 
     // --- 2. Look up the source's recorded hash (checked during the copy) ---
     Expected exp = given ? *given : sidecar_expectation(src);
     if (!exp.from.empty() && opts.verbose)
-        std::cerr << "checkcp: Verifying source: " << src << " against " << exp.from << "\n";
+        log << "checkcp: Verifying source: " << src << " against " << exp.from << "\n";
     if (!exp.problem.empty()) {
-        if (!integrity_failure(src.string() + ": " + exp.problem, "", "Not copied.", opts, warnings))
+        if (!integrity_failure(src.string() + ": " + exp.problem, "", "Not copied.", opts, warnings,
+                               log))
             return false;
         exp.hash.clear();
     }
@@ -159,7 +175,7 @@ static bool copy_file_core(const fs::path& src, const fs::path& dst,
         (fs::exists(dst, ec) && fs::exists(dst_sc, ec)) ? read_sidecar(dst_sc) : "";
 
     if (opts.verbose)
-        std::cerr << "checkcp: " << src.string() << " -> " << dst.string() << "\n";
+        log << "checkcp: " << src.string() << " -> " << dst.string() << "\n";
 
     // --- 4. Copy + hash in one read; the copy is committed only if the hash matches ---
     CopyResult r;
@@ -172,13 +188,13 @@ static bool copy_file_core(const fs::path& src, const fs::path& dst,
         copts.allow_mismatch = opts.force;
         r = copy_and_sha256(src, dst, copts);
     } catch (const std::exception& e) {
-        std::cerr << "checkcp: ERROR: " << e.what() << "\n";
+        log << "checkcp: ERROR: " << e.what() << "\n";
         return false;
     }
 
     if (r.skipped) {  // -n: dst appeared after the check above; it was not replaced.
         if (opts.verbose)
-            std::cerr << "checkcp: Skipping (no-clobber): " << dst << "\n";
+            log << "checkcp: Skipping (no-clobber): " << dst << "\n";
         return true;
     }
 
@@ -188,24 +204,24 @@ static bool copy_file_core(const fs::path& src, const fs::path& dst,
         const std::string detail = "checkcp:   Stored:   " + expected + "\n"
                                    "checkcp:   Computed: " + r.hash + "\n";
         if (!r.committed) {
-            std::cerr << "checkcp: ERROR: " << head << "\n" << detail
+            log << "checkcp: ERROR: " << head << "\n" << detail
                       << "checkcp:   Not copied; " << dst << " left unchanged. "
                          "Use --force to copy it anyway.\n";
             return false;
         }
         if (!opts.force) {
             // Only possible for a non-regular destination, which is written in place.
-            std::cerr << "checkcp: ERROR: " << head << "\n" << detail
+            log << "checkcp: ERROR: " << head << "\n" << detail
                       << "checkcp:   The data was already written to " << dst
                       << " (not a regular file, so it could not be held back).\n";
             return false;
         }
-        std::cerr << "checkcp: WARNING: " << head << "\n" << detail
+        log << "checkcp: WARNING: " << head << "\n" << detail
                   << "checkcp:   Copied anyway (--force); the destination's sidecar records "
                      "the current content.\n";
         ++warnings;
     } else if (!expected.empty() && opts.verbose) {
-        std::cerr << "checkcp: Source OK: " << src << "\n";
+        log << "checkcp: Source OK: " << src << "\n";
     }
 
     out_hash = r.hash;
@@ -213,7 +229,7 @@ static bool copy_file_core(const fs::path& src, const fs::path& dst,
 
     // --- 5. Warn if destination content changed ---
     if (!prev_hash.empty() && prev_hash != out_hash) {
-        std::cerr << "checkcp: WARNING: Destination replaced with different content: " << dst << "\n"
+        log << "checkcp: WARNING: Destination replaced with different content: " << dst << "\n"
                   << "checkcp:   Previous: " << prev_hash << "\n"
                   << "checkcp:   New:      " << out_hash << "\n";
         ++warnings;
@@ -221,7 +237,7 @@ static bool copy_file_core(const fs::path& src, const fs::path& dst,
 
     // --- 6. Report anything -p could not apply ---
     if (!preserve_warning.empty()) {
-        std::cerr << "checkcp: WARNING: " << preserve_warning << "\n";
+        log << "checkcp: WARNING: " << preserve_warning << "\n";
         ++warnings;
     }
 
@@ -355,6 +371,157 @@ static void warn_preserve_dir(const fs::path& src, const fs::path& dst, bool nof
     }
 }
 
+// Runs tasks on a few worker threads. With no workers (jobs = 1, or if no
+// thread can be started) each task runs immediately on the calling thread.
+class WorkerPool {
+public:
+    explicit WorkerPool(unsigned workers) {
+        try {
+            for (unsigned i = 0; i < workers; ++i)
+                threads_.emplace_back([this] { run(); });
+        } catch (const std::system_error&) {
+            // Fewer threads than asked for; with none, tasks run inline.
+        }
+    }
+    ~WorkerPool() { finish(); }
+    WorkerPool(const WorkerPool&) = delete;
+    WorkerPool& operator=(const WorkerPool&) = delete;
+
+    // Queues a task. Blocks while the queue is full, so a huge tree isn't
+    // queued all at once.
+    void submit(std::function<void()> task) {
+        if (threads_.empty()) {
+            task();
+            return;
+        }
+        {
+            std::unique_lock<std::mutex> lk(m_);
+            space_.wait(lk, [&] { return queue_.size() < 2 * threads_.size(); });
+            queue_.push_back(std::move(task));
+        }
+        ready_.notify_one();
+    }
+
+    // Runs every queued task to completion, then stops the workers.
+    void finish() {
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            closing_ = true;
+        }
+        ready_.notify_all();
+        for (auto& t : threads_)
+            t.join();
+        threads_.clear();
+    }
+
+private:
+    void run() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lk(m_);
+                ready_.wait(lk, [&] { return closing_ || !queue_.empty(); });
+                if (queue_.empty())
+                    return;  // Closing, and nothing left to do.
+                task = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            space_.notify_one();
+            task();
+        }
+    }
+
+    std::vector<std::thread> threads_;
+    std::deque<std::function<void()>> queue_;
+    std::mutex m_;
+    std::condition_variable ready_, space_;
+    bool closing_ = false;
+};
+
+// The outcome of one file copied by a worker. Only the main thread prints
+// and updates the shared counters, from these, so output from parallel copies
+// never interleaves.
+struct FileResult {
+    fs::path rel;
+    std::string hash;
+    std::string log;
+    bool ok = false;
+    int warnings = 0;
+    int copied = 0;
+};
+
+// Copies files on a WorkerPool (opts.jobs at once). Only the owning thread
+// prints and updates the shared counters, from each file's FileResult, so
+// output from parallel copies never interleaves.
+class FileCopier {
+public:
+    FileCopier(const Options& opts, int& warnings, int& errors, int& copied)
+        : opts_(opts), warnings_(warnings), errors_(errors), copied_(copied),
+          pool_(opts.jobs > 1 ? opts.jobs : 0) {}
+
+    // Queues a copy of src to dst; its hash will be recorded under rel.
+    // expected: the hash from a checksums.sha256, or null to use src's own sidecar.
+    void add(const fs::path& src, const fs::path& dst, const fs::path& rel,
+             bool nofollow_dst, const Expected* expected) {
+        results_.push_back(std::make_unique<FileResult>());
+        FileResult* r = results_.back().get();
+        r->rel = rel;
+        const bool has_expected = expected != nullptr;
+        const Expected exp = has_expected ? *expected : Expected{};
+        pool_.submit([this, r, src, dst, nofollow_dst, exp, has_expected] {
+            std::ostringstream log;
+            try {
+                r->ok = copy_file_core(src, dst, opts_, r->warnings, r->copied, r->hash,
+                                       nofollow_dst, has_expected ? &exp : nullptr, log);
+            } catch (const std::exception& e) {
+                log << "checkcp: ERROR: " << src << ": " << e.what() << "\n";
+                r->ok = false;
+            }
+            r->log = log.str();
+            std::lock_guard<std::mutex> lk(done_mutex_);
+            done_.push_back(r);
+        });
+    }
+
+    // Prints and counts the copies that have finished since the last call.
+    void report() {
+        std::vector<FileResult*> batch;
+        {
+            std::lock_guard<std::mutex> lk(done_mutex_);
+            batch.swap(done_);
+        }
+        for (FileResult* r : batch) {
+            std::cerr << r->log;
+            warnings_ += r->warnings;
+            copied_ += r->copied;
+            if (!r->ok)
+                ++errors_;
+        }
+    }
+
+    // Waits for every copy and reports it. Returns (rel, hash) for each file
+    // copied, in the order they were added, whatever order they finished in.
+    std::vector<std::pair<fs::path, std::string>> finish() {
+        pool_.finish();
+        report();
+        std::vector<std::pair<fs::path, std::string>> entries;
+        for (const auto& r : results_)
+            if (r->ok && !r->hash.empty())
+                entries.emplace_back(r->rel, r->hash);
+        return entries;
+    }
+
+private:
+    const Options& opts_;
+    int& warnings_;
+    int& errors_;
+    int& copied_;
+    std::vector<std::unique_ptr<FileResult>> results_;
+    std::mutex done_mutex_;
+    std::vector<FileResult*> done_;  // finished, not yet reported
+    WorkerPool pool_;  // Last, so it is destroyed (and joined) first.
+};
+
 // Hashes listed in the checksums.sha256 files of a source tree, keyed by path
 // relative to the top of the tree.
 struct ManifestEntry {
@@ -432,7 +599,9 @@ static void copy_dir_recursive(const fs::path& src_dir, const fs::path& dst_dir,
     if (opts.preserve)
         warn_preserve_dir(src_dir, dst_dir, false, warnings);
 
-    std::vector<std::pair<fs::path, std::string>> entries;
+    // File copies run in parallel. Their results are kept in the order the
+    // files were found, so checksums.sha256 lists them in that order.
+    FileCopier copier(opts, warnings, errors, copied);
 
     // Handles one entry. Returns false if the iterator must not descend into it.
     auto handle = [&](const fs::directory_entry& entry) -> bool {
@@ -514,7 +683,7 @@ static void copy_dir_recursive(const fs::path& src_dir, const fs::path& dst_dir,
 
         if (fs::is_regular_file(st)) {
             Expected exp;
-            const Expected* given = nullptr;
+            bool has_expected = false;
             auto m = manifest.find(rel.string());
             if (m != manifest.end()) {
                 m->second.seen = true;
@@ -522,15 +691,9 @@ static void copy_dir_recursive(const fs::path& src_dir, const fs::path& dst_dir,
                 exp.from = m->second.from;
                 if (m->second.conflict)
                     exp.problem = "conflicting hashes in " + m->second.from;
-                given = &exp;
+                has_expected = true;
             }
-            std::string hash;
-            if (copy_file_core(src_entry, dst_entry, opts, warnings, copied, hash, true, given)) {
-                if (!hash.empty())
-                    entries.emplace_back(rel, hash);
-            } else {
-                ++errors;
-            }
+            copier.add(src_entry, dst_entry, rel, true, has_expected ? &exp : nullptr);
             return false;
         }
 
@@ -551,6 +714,7 @@ static void copy_dir_recursive(const fs::path& src_dir, const fs::path& dst_dir,
     while (!ec && it != end) {
         if (!handle(*it))
             it.disable_recursion_pending();
+        copier.report();
         it.increment(ec);
         if (ec) {
             std::cerr << "checkcp: ERROR: Cannot read directory under " << src_dir << ": "
@@ -558,6 +722,8 @@ static void copy_dir_recursive(const fs::path& src_dir, const fs::path& dst_dir,
             ++errors;
         }
     }
+
+    const std::vector<std::pair<fs::path, std::string>> entries = copier.finish();
 
     // A file listed in a manifest but no longer in the tree is an integrity
     // failure too: deleting a file mustn't go unnoticed.
@@ -637,6 +803,25 @@ static int run(int argc, char* argv[]) {
             opts.recursive = true;
         } else if (arg == "--force") {
             opts.force = true;
+        } else if (arg == "--jobs" || arg == "-j" || arg.rfind("--jobs=", 0) == 0 ||
+                   (arg.size() > 2 && arg.compare(0, 2, "-j") == 0)) {
+            std::string value;
+            if (arg == "--jobs" || arg == "-j") {
+                if (i + 1 >= argc) {
+                    std::cerr << "checkcp: " << arg << " requires a number\n";
+                    return 1;
+                }
+                value = argv[++i];
+            } else {
+                value = arg.substr(arg[1] == 'j' ? 2 : 7);
+            }
+            char* endp = nullptr;
+            const long n = std::strtol(value.c_str(), &endp, 10);
+            if (value.empty() || *endp != '\0' || n < 1 || n > 64) {
+                std::cerr << "checkcp: Invalid job count '" << value << "' (1-64)\n";
+                return 1;
+            }
+            opts.jobs = static_cast<unsigned>(n);
         } else if (arg.size() > 1 && arg[0] == '-' && arg[1] != '-') {
             // Combined short flags: -rv, -rp, etc.
             for (size_t j = 1; j < arg.size(); ++j) {
@@ -687,12 +872,36 @@ static int run(int argc, char* argv[]) {
     const bool use_shared_sidecar = (sources.size() > 1);
     std::vector<std::pair<fs::path, std::string>> shared_entries;
 
+    // In a multi-file copy, loose files are copied in parallel. Before a
+    // directory source, the files queued so far are finished, so no more than
+    // opts.jobs files are ever copied at once.
+    std::unique_ptr<FileCopier> loose;
+    auto finish_loose = [&] {
+        if (!loose)
+            return;
+        for (auto& e : loose->finish())
+            shared_entries.push_back(std::move(e));
+        loose.reset();
+    };
+
+    // Two sources with the same name would land on the same destination; the
+    // second would silently replace the first (or, in parallel, race with it).
+    std::set<fs::path> just_created;
+
     for (const auto& src : sources) {
         std::error_code ec;
         const fs::file_status st = fs::status(src, ec);
         if (!fs::exists(st)) {
             std::cerr << "checkcp: " << src << ": "
                       << (ec ? ec.message() : "No such file or directory") << "\n";
+            ++errors;
+            continue;
+        }
+
+        const fs::path planned = dest_is_dir ? (dest / src.filename()).lexically_normal() : dest;
+        if (use_shared_sidecar && !just_created.insert(planned).second) {
+            std::cerr << "checkcp: ERROR: Will not overwrite just-created " << planned
+                      << " with " << src << "\n";
             ++errors;
             continue;
         }
@@ -714,6 +923,7 @@ static int run(int argc, char* argv[]) {
                 ++errors;
                 continue;
             }
+            finish_loose();
             copy_dir_recursive(src, actual_dst, opts, warnings, errors, copied);
             continue;
         }
@@ -728,18 +938,17 @@ static int run(int argc, char* argv[]) {
         const fs::path actual_dst = dest_is_dir ? dest / src.filename() : dest;
 
         if (use_shared_sidecar) {
-            std::string hash;
-            if (copy_file_core(src, actual_dst, opts, warnings, copied, hash)) {
-                if (!hash.empty())
-                    shared_entries.emplace_back(actual_dst.filename(), hash);
-            } else {
-                ++errors;
-            }
+            if (!loose)
+                loose = std::make_unique<FileCopier>(opts, warnings, errors, copied);
+            loose->add(src, actual_dst, actual_dst.filename(), false, nullptr);
+            loose->report();
         } else {
             if (!copy_with_integrity(src, actual_dst, opts, warnings, copied))
                 ++errors;
         }
     }
+
+    finish_loose();
 
     if (!shared_entries.empty()) {
         write_primary_manifest(dest / "checksums.sha256", shared_entries, warnings, errors);

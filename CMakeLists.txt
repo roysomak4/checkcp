@@ -16,6 +16,7 @@ check_pie_supported()
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 find_package(OpenSSL REQUIRED)
+find_package(Threads REQUIRED)
 
 add_executable(checkcp
     src/main.cpp
@@ -23,7 +24,7 @@ add_executable(checkcp
 )
 
 target_include_directories(checkcp PRIVATE src)
-target_link_libraries(checkcp PRIVATE OpenSSL::Crypto)
+target_link_libraries(checkcp PRIVATE OpenSSL::Crypto Threads::Threads)
 
 target_compile_options(checkcp PRIVATE
     -Wall

@@ -158,6 +158,8 @@ Options:
   -p, --preserve       Preserve mode, owner and group where permitted; setuid/setgid
                        bits are dropped if the owner/group cannot be kept
   -n, --no-clobber     Do not overwrite existing destination files
+  -j, --jobs N         Copy up to N files at once with -r or several sources
+                       (default 4; use 1 for spinning disks)
       --force          Copy a source even if it fails its .sha256 check; the
                        destination's sidecar then records the current content
       --verify FILE    Verify FILE against its .sha256 sidecar and exit
@@ -205,6 +207,18 @@ Sidecar files follow the standard `sha256sum` format and can be verified indepen
 ```bash
 sha256sum --check target.txt.sha256
 ```
+
+## Performance
+
+checkcp reads each file once. Large files are hashed on a second thread while they are being written, so hashing and I/O overlap. With `-r`, or when copying several files into a folder, up to 4 files are copied at once (`-j N` to change it). On an Apple M4 with an internal SSD this gives roughly:
+
+| Copy | Before | Now |
+|---|---|---|
+| One 2 GB file | ~1.0 s | ~0.7 s |
+| `-r` of 10,000 small files (180 MB) | ~1.2 s | ~0.6 s |
+| `-r` of 200 × 8 MB files | ~1.05 s | ~0.45 s |
+
+On spinning disks, parallel reads cause extra seeking, so use `-j 1` there. The order of `checksums.sha256` and of the copy itself doesn't depend on `-j`.
 
 ## What the checksums protect against
 
