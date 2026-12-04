@@ -155,8 +155,11 @@ Usage: checkcp [OPTIONS] SOURCE DEST
 Options:
   -r, -R, --recursive  Copy directories recursively
   -v, --verbose        Report each file copied
-  -p, --preserve       Preserve source file permissions
+  -p, --preserve       Preserve mode, owner and group where permitted; setuid/setgid
+                       bits are dropped if the owner/group cannot be kept
   -n, --no-clobber     Do not overwrite existing destination files
+      --force          Copy a source even if it fails its .sha256 check; the
+                       destination's sidecar then records the current content
       --verify FILE    Verify FILE against its .sha256 sidecar and exit
   -h, --help           Show this help
 ```
@@ -181,13 +184,30 @@ checkcp --verify target.txt
 
 For every copy operation `checkcp`:
 
-1. Checks whether the source has an existing `.sha256` sidecar and warns if the hash does not match.
-2. Copies the file and computes its SHA-256 hash in a single streaming pass.
+1. Checks whether the source has an existing `.sha256` sidecar. If the hash does not match (or the sidecar is malformed or the source can't be read), the file is **not copied** and checkcp exits 1. Pass `--force` to copy it anyway; it is then copied with a warning, and the destination's sidecar records the file's current content.
+   With `-r`, any `checksums.sha256` in the source tree (such as one written by an earlier `checkcp -r`) is checked the same way, and a file it lists that is missing from the tree is an error. Only devices, FIFOs and sockets are skipped: sources must be regular files, directories or symlinks.
+2. Copies the file and computes its SHA-256 hash in a single streaming pass, so the bytes that are checked against the source's sidecar are exactly the bytes that are copied. The copy is written to a hidden temp file next to the destination and only renamed into place once it is complete and its hash checks out, so a refused or failed copy leaves an existing destination untouched. (As with `rsync`, an overwritten destination becomes a new file: hard links to the old one keep the old content. Its mode, and its owner where permitted, are kept.)
 3. Warns if the destination previously existed with different content.
-4. Writes a `.sha256` sidecar next to the destination file in sha256sum-compatible format.
+4. Records the hashes in sha256sum-compatible format:
+
+   | Command | Checksums written |
+   |---|---|
+   | `checkcp file dest` | `dest.sha256` next to the copy |
+   | `checkcp f1 f2 dir/` | one `dir/checksums.sha256` listing the files by name |
+   | `checkcp -r src dir/` | one `dir/src/checksums.sha256` listing every file in the tree by its path relative to that folder (`sub/deep.txt`) |
+
+   An existing `checksums.sha256` is **merged, not overwritten**: lines for the files just copied are updated or added, lines for other files that are still there (for example files skipped by `-n`, or copied by an earlier run) are kept, and lines for files that no longer exist are dropped. Other checksum records an earlier copy left for the same files, such as a `file.sha256` next to a file or a `checksums.sha256` in a subfolder, are updated too, so none of them is left describing old content.
+
+**Exit status:** `0` if every file was copied and its sidecar written, `1` if anything failed (including a source that fails verification without `--force`, or a sidecar that couldn't be written). Warnings, such as a destination replaced with different content, a forced copy, or setuid/setgid bits dropped by `-p`, are printed but don't change the exit status.
 
 Sidecar files follow the standard `sha256sum` format and can be verified independently:
 
 ```bash
 sha256sum --check target.txt.sha256
 ```
+
+## What the checksums protect against
+
+The `.sha256` sidecars and `checksums.sha256` files are plain hashes. They are not signed or keyed, so they detect **accidental** changes: bit rot, truncated or interrupted copies, a failing disk, a file edited by mistake. They do **not** protect against someone who deliberately modifies a file: anyone who can change a file can usually also change, or delete, the checksum stored next to it. A `VERIFIED` result means the copy matches the checksums found alongside the source, not that the data is authentic.
+
+To detect deliberate tampering, keep checksums somewhere an attacker can't write, such as a separate read-only location or a signed manifest (for example with `gpg --detach-sign checksums.sha256`), and check them against that copy.
