@@ -10,10 +10,25 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# -DCHECKCP_STATIC=ON links a fully static binary (Linux only): no shared
+# libraries are needed at run time. It is still a PIE (-static-pie), so ASLR
+# applies. Needs static OpenSSL, libc and libstdc++ (see README).
+option(CHECKCP_STATIC "Link a fully static executable" OFF)
+if(CHECKCP_STATIC)
+    if(APPLE)
+        message(FATAL_ERROR "CHECKCP_STATIC is not supported on macOS, which has no static system libraries")
+    endif()
+    set(OPENSSL_USE_STATIC_LIBS TRUE)
+endif()
+
 # Position-independent executable, so ASLR applies to the program itself.
-include(CheckPIESupported)
-check_pie_supported()
+# A static build links with -static-pie instead (below): check_pie_supported()
+# would make CMake add -pie after it, and the later flag wins.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if(NOT CHECKCP_STATIC)
+    include(CheckPIESupported)
+    check_pie_supported()
+endif()
 
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
@@ -38,6 +53,10 @@ target_compile_options(checkcp PRIVATE
 # Full RELRO: read-only relocations and GOT after startup (ELF only).
 if(NOT APPLE)
     target_link_options(checkcp PRIVATE -Wl,-z,relro -Wl,-z,now)
+endif()
+
+if(CHECKCP_STATIC)
+    target_link_options(checkcp PRIVATE -static-pie)
 endif()
 
 install(TARGETS checkcp DESTINATION bin)

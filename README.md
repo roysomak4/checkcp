@@ -146,6 +146,34 @@ The compiled binary is placed at `build/checkcp`.
 
 ---
 
+### Fully static binary (Linux only)
+
+A static build needs no shared libraries at run time, so you can copy one binary to any Linux machine with the same CPU architecture. It is still built as a position-independent executable (`-static-pie`), so ASLR still applies.
+
+```bash
+# GNU Make (run `make clean` first if you've already built checkcp)
+make STATIC=1
+
+# or CMake
+cmake -B build -DCHECKCP_STATIC=ON
+cmake --build build
+```
+
+To check the result, run `file checkcp`: it should say `static-pie linked`, and `ldd checkcp` should say `statically linked`.
+
+This needs static versions of OpenSSL's `libcrypto`, glibc and libstdc++:
+
+| Distribution | Packages |
+|---|---|
+| Debian / Ubuntu | `libssl-dev` (includes `libcrypto.a`); glibc and libstdc++ static libraries come with `g++` |
+| Fedora / RHEL / Rocky | `openssl-devel openssl-libs-static glibc-static libstdc++-static` (on RHEL/Rocky, `glibc-static` is in the CRB repository) |
+
+While linking you will see warnings that `dlopen`, `getaddrinfo` and `gethostbyname` "require at runtime the shared libraries from the glibc version used for linking". These come from parts of OpenSSL that checkcp never calls (network lookups and loading modules), so you can ignore them. If your system's `openssl.cnf` loads an external provider module, such as a FIPS module, the static binary may not be able to load it. checkcp only needs SHA-256, which is built in.
+
+macOS has no static system libraries, so both options stop with an error there.
+
+---
+
 ## Usage
 
 ```
